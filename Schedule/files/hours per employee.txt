@@ -1,0 +1,6 @@
+These are the max hours per employee:
+Liz and Brendan – 20
+
+Shae – 15
+
+Mariah, Deb, Nico, Max – 40
