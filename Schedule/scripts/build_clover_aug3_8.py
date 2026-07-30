@@ -14,6 +14,8 @@ Decisions confirmed with the manager while building this week:
 - Deb is on medical leave and does not work this week at all (previously she
   filled Nico's absence; that fallback no longer exists).
 """
+from collections import defaultdict
+
 import openpyxl
 from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 from openpyxl.utils import get_column_letter
@@ -101,32 +103,97 @@ WRAP_LEFT = Alignment(wrap_text=True, vertical="center", horizontal="left")
 
 DESK_EXCLUDED_WEEKDAYS = {"Shae"}  # shelver, never on the desk grid Mon-Fri (design.md #16)
 
+# design.md #20/#23: no more than 2 hours on the desk in a row, daily totals
+# around 5-6 hours - but (confirmed with manager) the 2-hour cap only applies
+# to full-day staff (Mariah/Max/Nico on their ~8.5h days); short single-shift
+# staff (Liz, Brendan - whose whole shift is already <=4h) work it as one
+# continuous block, matching the historical pattern in Weekly Schedule (1).xlsx
+# where Liz/Brendan are never split up but Mariah/Max/Nico always are.
+MAX_CONSECUTIVE = 2
+DAILY_CAP = 6
+DAILY_TARGET = 5
+FULL_DAY_THRESHOLD_MIN = 4 * 60  # shifts longer than this are subject to MAX_CONSECUTIVE
 
-def desk_rotation(entries, exclude=frozenset(), emergency_fill=None):
-    """Pick exactly <=2 people to staff the desk each hour: keep continuity
-    where possible, and when a slot opens up, fill it with whoever's had the
+
+def desk_rotation(entries, exclude=frozenset(), emergency_fill=None, hours=HOURS):
+    """Pick exactly <=2 people to staff the desk each hour. Full-day staff
+    (shift longer than FULL_DAY_THRESHOLD_MIN) are capped at MAX_CONSECUTIVE
+    hours in a row, forcing at least a 1-hour break before they can return;
+    short-shift staff have no consecutive-hour cap since their whole shift is
+    already under it. Everyone is capped at DAILY_CAP total hours for the day;
+    candidates are picked preferring whoever's under DAILY_TARGET and then
     least desk time so far (ties broken by declared order in `entries`, not
-    raw clock-in time - two people both available since the bucket's start
-    must tie, even if one's clock-in minute is later than the other's within
-    that same hour). Names in `exclude` are still "clocked in" but not
-    eligible for the desk grid. `emergency_fill` is an optional {hour_label: name}
-    override applied after the fact for hours where nobody else is available
+    raw clock-in time).
+
+    Lookahead: if the very next hour will force both remaining full-day people
+    to work regardless (only 2 people clocked in then, no short-shift relief
+    available), and THIS hour still has a real alternative (more than 2 people
+    on the clock), whichever full-day person is already mid-block gets rested
+    now instead of carried into that hour - so whoever enters the forced
+    stretch starts fresh (0 consecutive hours) rather than already partway
+    through their own block. Without this, the same person could get dragged
+    through their normal 2-hour block AND the entire forced stretch back to
+    back, for 4+ hours straight - which is exactly the bug this fixes.
+
+    If honoring the break/cap would still leave the desk short of 2 people
+    (nobody else is clocked in - design.md #23's own "unless it's an
+    emergency" carve-out), the rule is overridden as a last resort -
+    `overrides` records every hour this happened so it can be flagged to the
+    manager. Names in `exclude` are still "clocked in" but not eligible for
+    the desk grid. `emergency_fill` is an optional {hour_label: name} override
+    applied after the fact for hours where nobody else is available at all
     (design.md #16's documented emergency exception for Shae)."""
     parsed = [(n, to_24h(s), to_24h(e)) for n, s, e in entries]
     order_index = {n: i for i, (n, _, _) in enumerate(parsed)}
+    cap_for = {n: (MAX_CONSECUTIVE if (e - s) > FULL_DAY_THRESHOLD_MIN else 99) for n, s, e in parsed}
+    full_day = {n for n, s, e in parsed if (e - s) > FULL_DAY_THRESHOLD_MIN}
     desk_time = {n: 0 for n, _, _ in parsed}
+    consec = {n: 0 for n, _, _ in parsed}
     current_pair = []
     track_a, track_b = {}, {}
-    for label, h0, h1 in HOURS:
+    overrides = []
+
+    avail_by_hour = []
+    for label, h0, h1 in hours:
         bucket_s, bucket_e = h0 * 60, h1 * 60
-        available = [n for n, s, e in parsed if s < bucket_e and e > bucket_s and n not in exclude]
-        current_pair = [p for p in current_pair if p in available]
-        candidates = sorted((p for p in available if p not in current_pair),
-                             key=lambda p: (desk_time[p], order_index[p]))
+        avail_by_hour.append({n for n, s, e in parsed if s < bucket_e and e > bucket_s and n not in exclude})
+
+    for idx, (label, h0, h1) in enumerate(hours):
+        available = avail_by_hour[idx]
+        danger_next = False
+        if idx + 1 < len(avail_by_hour) and len(available) > 2:
+            nxt = avail_by_hour[idx + 1]
+            nxt_full_day = [n for n in nxt if n in full_day]
+            if 0 < len(nxt) <= 2 and len(nxt_full_day) == len(nxt):
+                danger_next = True
+        eligible = [n for n in available if desk_time[n] < DAILY_CAP and consec[n] < cap_for[n]]
+        kept = [p for p in current_pair if p in eligible]
+        forced_rest = set()
+        if danger_next:
+            for p in list(kept):
+                if p in full_day and consec[p] > 0:
+                    alt = [n for n in eligible if n in full_day and n != p and consec[n] == 0]
+                    if alt:
+                        kept.remove(p)
+                        forced_rest.add(p)
+        pool = [p for p in eligible if p not in kept and p not in forced_rest]
+        candidates = sorted(pool, key=lambda p: (desk_time[p] >= DAILY_TARGET, desk_time[p], order_index[p]))
+        current_pair = kept
         while len(current_pair) < 2 and candidates:
             current_pair.append(candidates.pop(0))
-        for p in current_pair:
-            desk_time[p] += 1
+        if len(current_pair) < 2:
+            fallback = sorted((n for n in available if n not in current_pair),
+                               key=lambda p: (desk_time[p], order_index[p]))
+            while len(current_pair) < 2 and fallback:
+                p = fallback.pop(0)
+                current_pair.append(p)
+                overrides.append((label, p))
+        for n in available:
+            if n in current_pair:
+                desk_time[n] += 1
+                consec[n] += 1
+            else:
+                consec[n] = 0
         if current_pair:
             track_a[label] = current_pair[0]
         if len(current_pair) > 1:
@@ -135,7 +202,7 @@ def desk_rotation(entries, exclude=frozenset(), emergency_fill=None):
         for label, name in emergency_fill.items():
             if label not in track_b:
                 track_b[label] = name
-    return track_a, track_b
+    return track_a, track_b, desk_time, overrides
 
 
 def main():
@@ -169,9 +236,15 @@ def main():
     ws.row_dimensions[2].height = 26
 
     row = 3
+    all_overrides = []
+    all_desk_totals = {}
     for weekday, date, entries, note, last_hour_idx in DAYS:
         emergency = {"5:00 - 6:00": "Shae", "6:00 - 7:00": "Shae"} if weekday == "Monday" else None
-        track_a, track_b = desk_rotation(entries, exclude=DESK_EXCLUDED_WEEKDAYS, emergency_fill=emergency)
+        day_hours = HOURS[:last_hour_idx - 9]
+        track_a, track_b, desk_time, overrides = desk_rotation(
+            entries, exclude=DESK_EXCLUDED_WEEKDAYS, emergency_fill=emergency, hours=day_hours)
+        all_overrides.extend((weekday, label, name) for label, name in overrides)
+        all_desk_totals[weekday] = desk_time
 
         labels = [shift_label(n, s, e) for n, s, e in entries]
         group1 = labels[0:2]
@@ -254,7 +327,7 @@ def main():
     ws.row_dimensions[r1].height = 30
 
     r2 = r1 + 1
-    track_a, _ = desk_rotation(entries)
+    track_a, _, _, _ = desk_rotation(entries, hours=HOURS[:5])
     for i, (hlabel, h0, h1) in enumerate(HOURS[:5]):
         cell = ws.cell(row=r2, column=4 + i, value=track_a.get(hlabel, ""))
         cell.alignment = WRAP
@@ -290,15 +363,44 @@ def main():
         "normally excluded weekdays) - shown in orange. Per design.md #16's emergency exception, Shae "
         "(already clocked in 4-7 for shelving) was placed on the desk for those two hours instead of "
         "shelving. This adds no extra hours for her - it's a reassignment of time she's already clocked in.",
-        "Shae's Saturday rotation (Aug 8) would nominally warrant +3h added elsewhere per design.md 6.1's "
-        "'8-hour equivalent day' rule for part-time staff, but adding it would push her to 17h against "
-        "her 15h cap - the cap takes precedence, so it was not applied. Her week totals 14h (9 weekday + "
-        "5 Saturday). Flagging for manager review in case the +3h is meant to be approved separately.",
+        "Shae's Saturday rotation (Aug 8) does not add +3h elsewhere in her week - per design.md #19, "
+        "her 15h cap holds regardless of working the weekend. Her week totals 14h (9 weekday + 5 Saturday).",
         "No Clover events fall in this week - the events export only has data through July 21, 2026.",
         "No holiday closures fall in this week.",
         "Weekly hour totals vs. caps: Liz 20/20, Brendan 20/20, Max 40/40, Mariah 37/40, Shae 14/15, "
         "Nico 8/40 (last day before leave). Deb: not scheduled (medical leave).",
+        "Desk-time rule (design.md #20/#23, confirmed with manager): full-day staff (Mariah/Max/Nico) "
+        "are never on the desk more than 2 hours in a row, with daily totals targeting 5-6 hours - "
+        "matching the actual rotation pattern in the historical Weekly Schedule (1).xlsx. Liz and "
+        "Brendan's shifts are already <=4h, so they work theirs as a single continuous block (matching "
+        "how they've always appeared in that historical schedule too). Daily desk totals this week: " +
+        "; ".join(f"{day} - " + ", ".join(f"{n} {h}h" for n, h in sorted(totals.items(), key=lambda x: -x[1]) if h)
+                  for day, totals in all_desk_totals.items()) + ".",
     ]
+    if all_overrides:
+        by_day = defaultdict(list)
+        for day, label, name in all_overrides:
+            by_day[day].append(f"{name} ({label})")
+        notes.append(
+            "The 2-hour rule couldn't be fully honored in a few spots because only 2 people were "
+            "clocked in at all during that window (no 3rd/4th person available to swap in) - design.md "
+            "#23's own 'unless it's an emergency' carve-out applies here, and coverage took priority "
+            "over the break: " +
+            "; ".join(f"{day}: {', '.join(items)}" for day, items in by_day.items()) + "."
+        )
+    cap_overages = {day: [(n, h) for n, h in totals.items() if h > DAILY_CAP]
+                    for day, totals in all_desk_totals.items()}
+    cap_overages = {d: v for d, v in cap_overages.items() if v}
+    if cap_overages:
+        notes.append(
+            "Daily desk-hour cap (6h) is exceeded on a few days: " +
+            "; ".join(f"{day} - " + ", ".join(f"{n} {h}h" for n, h in items) for day, items in cap_overages.items()) +
+            ". This happens because Mariah's shift ends at 5pm while Max/Brendan work until 7pm (or vice "
+            "versa Thursday), so during the last open hour the earlier-leaving person genuinely isn't "
+            "clocked in anymore - whoever's left covering the evening has no one to hand off to. Fixing "
+            "this would mean changing someone's actual shift hours in Normal Shifts.docx, not something "
+            "the rotation can route around."
+        )
     for n in notes:
         ws.cell(row=row, column=1, value=f"- {n}").font = FONT_NOTE
         ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=13)
@@ -308,7 +410,7 @@ def main():
 
     ws.freeze_panes = "D3"
 
-    out_path = "Clover_Aug3-8_2026.xlsx"
+    out_path = "sample schedules/Clover_Aug3-8_2026.xlsx"
     wb.save(out_path)
     print(f"Saved {out_path}")
 

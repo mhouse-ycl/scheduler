@@ -52,7 +52,19 @@ This is the design document for the Clover weekly desk schedule
 
 18\. If you see staff with 8.5 daily shifts that is because they take a 30 minute unpaid lunch break. please account for this.
 
-19 Is Shae works the weekend, she does not get extra hours elsewhere in the week. Here cap is 15 hours per week. 
+19 Is Shae works the weekend, she does not get extra hours elsewhere in the week. Here cap is 15 hours per week.
 
-17.If you have any questions ask me. 
+20 - no more than 5-6 hours a day for staff on the desk
+
+21\. employees take lunch between 12-2 so there needs to be a break for them as well off the desk to do that
+
+22\. Please look at the "Weekly Schedule (1).xlsx for an idea of how to spread staff out over the day 
+
+23\. No one should work more than 2 hours on the desk in a row unless it is an emergency
+
+
+
+
+
+99.If you have any questions ask me.
 
