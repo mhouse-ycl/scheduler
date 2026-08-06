@@ -94,9 +94,10 @@ FONT_DAY = Font(bold=True, size=12, color=ACCENT)
 FONT_NOTE = Font(italic=True, size=8, color="757575")
 FONT_NORMAL = Font(size=10)
 THIN = Side(style="thin", color="D0D0D0")
-THICK_TOP = Side(style="medium", color=ACCENT)
+THICK_TOP = Side(style="thick", color=ACCENT)
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 DAY_START_BORDER = Border(left=THIN, right=THIN, top=THICK_TOP, bottom=THIN)
+SPACER_ROW_HEIGHT = 8
 WRAP = Alignment(wrap_text=True, vertical="center", horizontal="center")
 WRAP_LEFT = Alignment(wrap_text=True, vertical="center", horizontal="left")
 
@@ -300,7 +301,9 @@ def main():
         ws.cell(row=r3, column=1).border = BORDER
         ws.cell(row=r3, column=2).border = BORDER
 
-        row = r3 + 1
+        spacer_row = r3 + 1
+        ws.row_dimensions[spacer_row].height = SPACER_ROW_HEIGHT
+        row = spacer_row + 1
 
     # Saturday block
     weekday, date, entries, note = SATURDAY
