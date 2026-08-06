@@ -31,6 +31,25 @@ Data notes:
   time off, so 2-person coverage is comfortably met without him. His
   documented availability (Wed-Fri 8:30-4:30, in-building) is preserved in
   this file's comments for whenever he IS needed.
+- UPDATED Aug 6: design.md picked up #33-35 since this script was first
+  built. All three are now implemented:
+    #33 (Mariah's 1pm lunch) - she's hard-excluded from the desk during the
+      "1:00 - 2:00" hour every day, via HOUR_EXCLUSIONS. Checked the roster:
+      at least 2 other people are always clocked in during that hour on
+      every day this week, so this doesn't create a coverage gap.
+    #34 (never pair Nico + Brendan) - enforced via AVOID_PAIR in
+      desk_rotation(). Checked the roster: every hour where both are clocked
+      in simultaneously also has a third person available, so this is
+      satisfiable with zero forced overrides this week (logged separately
+      from the #23 emergency overrides if that ever changes on a future,
+      thinner-staffed week).
+    #35 (spread hours, ~4h not 5-6h, except Liz/Brendan) - DAILY_TARGET
+      dropped from 5 to 4 for this build. This directly resolves the
+      #29/#31 tension ALGORITHM.md already flagged for well-staffed weeks
+      (#31's "prefer 5-6h" was judged to apply mainly to short-staffed weeks
+      like Aug 3-8 - #35 now makes that explicit for a fully-staffed week
+      like this one). Aug 3-8's script is untouched - it's short-staffed,
+      where #31 still governs.
 """
 from collections import defaultdict
 
@@ -127,10 +146,12 @@ SPACER_ROW_HEIGHT = 8
 
 
 DESK_EXCLUDED_WEEKDAYS = {"Shae"}  # shelver, never on the desk grid Mon-Fri (design.md #16)
+HOUR_EXCLUSIONS = {"1:00 - 2:00": {"Mariah"}}  # design.md #33: Mariah's lunch
+AVOID_PAIR = {"Nico", "Brendan"}  # design.md #34: never schedule these two together
 
 MAX_CONSECUTIVE = 2
 DAILY_CAP = 6
-DAILY_TARGET = 5
+DAILY_TARGET = 4  # design.md #35: spread to ~4h, not 5-6h, on a well-staffed week (was 5)
 FULL_DAY_THRESHOLD_MIN = 4 * 60
 MIN_DESK_HOURS = 2  # design.md #28: anyone with a shift that day works >=2 desk hours (except Shae)
 BRENDAN_SOFT_CAP = 3  # design.md #30: give Brendan an hour off desk when possible (soft - see below)
@@ -184,11 +205,13 @@ def desk_rotation(entries, exclude=frozenset(), emergency_fill=None, hours=HOURS
     current_pair = []
     track_a, track_b = {}, {}
     overrides = []
+    pair_overrides = []
 
     avail_by_hour = []
     for label, h0, h1 in hours:
         bucket_s, bucket_e = h0 * 60, h1 * 60
-        avail_by_hour.append({n for n, s, e in parsed if s < bucket_e and e > bucket_s and n not in exclude})
+        hour_excluded = exclude | HOUR_EXCLUSIONS.get(label, frozenset())
+        avail_by_hour.append({n for n, s, e in parsed if s < bucket_e and e > bucket_s and n not in hour_excluded})
 
     remaining_avail = []
     for idx in range(len(hours)):
@@ -213,19 +236,39 @@ def desk_rotation(entries, exclude=frozenset(), emergency_fill=None, hours=HOURS
                     if alt:
                         kept.remove(p)
                         forced_rest.add(p)
-        pool = [p for p in eligible if p not in kept and p not in forced_rest]
+        def partner_of(p):
+            return next(iter(AVOID_PAIR - {p}), None) if p in AVOID_PAIR else None
+
+        def drop_partner(options, already):
+            blocked = {partner_of(p) for p in already if partner_of(p)}
+            return [n for n in options if n not in blocked]
+
+        pool = drop_partner([p for p in eligible if p not in kept and p not in forced_rest], kept)
         candidates = sorted(pool, key=lambda p: (desk_time[p] >= DAILY_TARGET, desk_time[p],
                                                   remaining_avail[idx][p], order_index[p]))
         current_pair = kept
         while len(current_pair) < 2 and candidates:
-            current_pair.append(candidates.pop(0))
+            pick = candidates.pop(0)
+            current_pair.append(pick)
+            candidates = drop_partner(candidates, current_pair)
         if len(current_pair) < 2:
             fallback = sorted((n for n in available if n not in current_pair),
                                key=lambda p: (desk_time[p], order_index[p]))
+            fallback = drop_partner(fallback, current_pair)
             while len(current_pair) < 2 and fallback:
                 p = fallback.pop(0)
                 current_pair.append(p)
                 overrides.append((label, p))
+                fallback = drop_partner(fallback, current_pair)
+            if len(current_pair) < 2:
+                # design.md #34 truly unavoidable: no non-partner left at all.
+                last_resort = sorted((n for n in available if n not in current_pair),
+                                      key=lambda p: (desk_time[p], order_index[p]))
+                while len(current_pair) < 2 and last_resort:
+                    p = last_resort.pop(0)
+                    current_pair.append(p)
+                    overrides.append((label, p))
+                    pair_overrides.append((label, p))
         for n in available:
             if n in current_pair:
                 desk_time[n] += 1
@@ -240,7 +283,7 @@ def desk_rotation(entries, exclude=frozenset(), emergency_fill=None, hours=HOURS
         for label, name in emergency_fill.items():
             if label not in track_b:
                 track_b[label] = name
-    return track_a, track_b, desk_time, overrides
+    return track_a, track_b, desk_time, overrides, pair_overrides
 
 
 def main():
@@ -275,13 +318,15 @@ def main():
 
     row = 3
     all_overrides = []
+    all_pair_overrides = []
     all_desk_totals = {}
     all_min_violations = []
     for weekday, date, entries, note, last_hour_idx in DAYS:
         day_hours = HOURS[:last_hour_idx - 9]
-        track_a, track_b, desk_time, overrides = desk_rotation(
+        track_a, track_b, desk_time, overrides, pair_overrides = desk_rotation(
             entries, exclude=DESK_EXCLUDED_WEEKDAYS, hours=day_hours)
         all_overrides.extend((weekday, label, name) for label, name in overrides)
+        all_pair_overrides.extend((weekday, label, name) for label, name in pair_overrides)
         all_desk_totals[weekday] = desk_time
         for n, s, e in entries:
             if n in DESK_EXCLUDED_WEEKDAYS:
@@ -407,7 +452,25 @@ def main():
         "Saturday, per above).",
         "design.md #28 (new): everyone with a shift that day works at least 2 desk hours (except Shae, "
         "who's emergency/Saturday-only). Verified below.",
+        "design.md #33 (new): Mariah is hard-excluded from the desk during the 1:00-2:00 hour every day "
+        "(her usual lunch time). Checked the roster first - at least 2 other people are clocked in during "
+        "that hour every day this week, so this didn't require any override.",
+        "design.md #34 (new): Nico and Brendan are never paired together on the desk. Checked the roster "
+        "first - every hour where both are clocked in simultaneously also has a third person available, "
+        "so this was fully satisfiable with zero forced overrides this week (see below if that changed).",
+        "design.md #35 (new): target desk hours per person dropped from 5 to 4 for this build, since this "
+        "week is fully staffed (resolves the #29/#31 tension ALGORITHM.md already flagged - #31's 'prefer "
+        "5-6h' is judged to apply mainly to short-staffed weeks like Aug 3-8, not this one). Liz and "
+        "Brendan are exempt per #35's own wording (Liz has no cap; Brendan keeps his separate #30 soft "
+        "cap of 3).",
     ]
+    if all_pair_overrides:
+        notes.append(
+            "WARNING - #34 violation: Nico and Brendan had to be paired together (no third person was "
+            "available): " +
+            "; ".join(f"{day} {label} ({name} forced in)" for day, label, name in all_pair_overrides) +
+            ". Investigate before publishing this schedule."
+        )
     if all_min_violations:
         notes.append(
             "WARNING - #28 violation: " +
